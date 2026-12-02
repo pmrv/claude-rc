@@ -6,11 +6,13 @@ on this machine can be driven from claude.ai/code or the Claude mobile app.
 - Working directory: `~/projects` (must be a trusted folder; run `claude`
   there once if not).
 - The session is named `<hostname>-concierge` (`--name`, from `%H` in the unit).
-- Persistent session: the unit runs `claude-rc-start`, which reattaches to the
-  session last recorded for the working directory (`--continue`) and only
-  creates a fresh one when there is nothing to continue. `--continue` only
-  finds sessions recorded within roughly the last 4 hours, so after a longer
-  downtime a new session is created.
+- Persistent session: the unit runs `claude-rc-start`, which reads the session
+  last recorded for the working directory from
+  `~/.claude/projects/<dir>/bridge-pointer.json` and reattaches to it with
+  `--session-id`, whatever its age (`--continue` would refuse anything older
+  than ~4 hours). A fresh session is created only when nothing is recorded or
+  the reattach is refused for a reason other than the network; network
+  failures exit 69 so systemd retries the same session.
 - To pin one fixed session regardless of age, put its ID in
   `~/.config/claude-rc/env` as `CLAUDE_RC_SESSION_ID=<id>` (uses
   `--session-id`; remove the line to return to `--continue`).

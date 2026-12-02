@@ -1,35 +1,57 @@
-#!/bin/sh
+#!/bin/bash
 # Start `claude remote-control` on one long-lived session named
 # "<hostname>-concierge", reattaching to it where possible instead of
 # creating a new session on every (re)start.
 #
-#   1. CLAUDE_RC_SESSION_ID set  -> reattach to exactly that session.
-#   2. otherwise                 -> `--continue` (the session last recorded for
-#                                   this directory, if recent enough).
-#   3. nothing to continue       -> fresh server with a new session.
+#   1. CLAUDE_RC_SESSION_ID set   -> reattach to exactly that session.
+#   2. bridge-pointer.json exists -> reattach to the session it records
+#                                    (--session-id: no age limit, unlike
+#                                    --continue's ~4 hour window).
+#   3. nothing recorded, or the recorded session is gone
+#                                 -> fresh server with a new session.
+#
+# A network failure never falls through to step 3: the script exits 69 so
+# systemd retries the reattach once the network is up.
 
 CLAUDE=${CLAUDE:-$HOME/.local/bin/claude}
 NAME=${CLAUDE_RC_NAME:-$(uname -n)-concierge}
-# A --continue that dies sooner than this is taken to mean "nothing recorded".
+# A reattach that dies sooner than this did not get going.
 QUICK_FAIL_SECS=60
 # Exit status claude uses when the API is unreachable (EX_UNAVAILABLE).
 EX_UNAVAILABLE=69
+# Messages that mean "could not talk to the server", not "no such session".
+NETWORK_ERRORS="Couldn't reach|EAI_AGAIN|ENOTFOUND|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENETUNREACH|network"
+
+# Claude Code's per-directory project folder: every non-alphanumeric -> "-".
+POINTER=$HOME/.claude/projects/$(pwd | sed 's/[^A-Za-z0-9]/-/g')/bridge-pointer.json
 
 if [ -n "${CLAUDE_RC_SESSION_ID:-}" ]; then
     exec "$CLAUDE" remote-control --session-id "$CLAUDE_RC_SESSION_ID"
 fi
 
-start=$(date +%s)
-"$CLAUDE" remote-control --continue --name "$NAME"
-rc=$?
-elapsed=$(( $(date +%s) - start ))
+sid=
+[ -r "$POINTER" ] && sid=$(jq -r '.sessionId // empty' "$POINTER" 2>/dev/null)
 
-# Network down, or the server ran for a while before dying: hand the failure
-# to systemd so the restart tries --continue again rather than orphaning the
-# session.
-if [ "$rc" -eq "$EX_UNAVAILABLE" ] || [ "$elapsed" -ge "$QUICK_FAIL_SECS" ]; then
-    exit "$rc"
+if [ -n "$sid" ]; then
+    errlog=$(mktemp)
+    trap 'rm -f "$errlog"' EXIT
+    start=$(date +%s)
+    # stderr still reaches the journal live; a copy is kept to classify failures.
+    "$CLAUDE" remote-control --session-id "$sid" 2> >(tee "$errlog" >&2)
+    rc=$?
+    wait  # let tee flush errlog
+    elapsed=$(( $(date +%s) - start ))
+
+    # Ran for a while, or the API was unreachable: let systemd retry the
+    # same session rather than orphaning it.
+    if [ "$rc" -eq "$EX_UNAVAILABLE" ] || [ "$elapsed" -ge "$QUICK_FAIL_SECS" ]; then
+        exit "$rc"
+    fi
+    if grep -qiE "$NETWORK_ERRORS" "$errlog"; then
+        echo "claude-rc: reattach to $sid failed on the network; retrying later" >&2
+        exit "$EX_UNAVAILABLE"
+    fi
+    echo "claude-rc: reattach to $sid exited $rc after ${elapsed}s; starting a fresh session" >&2
 fi
 
-echo "claude-rc: --continue exited $rc after ${elapsed}s; starting a fresh session" >&2
 exec "$CLAUDE" remote-control --name "$NAME"
