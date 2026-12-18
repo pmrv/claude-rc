@@ -11,8 +11,10 @@ Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 Environment=CLAUDE_RC_NAME=%H-concierge
 # Optional: CLAUDE_RC_SESSION_ID=<id> pins the server to one fixed session.
 EnvironmentFile=-%h/.config/claude-rc/env
-# Reattaches to the previous session (--continue) and only falls back to a
-# fresh one when there is nothing to continue; see the script.
+# Reattaches to the previous session (--session-id, recorded in
+# ~/.local/state/claude-rc/session-id) and only falls back to a fresh one
+# when nothing is recorded or the session is refused; see the script.
+StateDirectory=claude-rc
 ExecStart=%h/projects/claude-rc/claude-rc-start
 # stdout is a status line redrawn every second; keep it out of the journal.
 StandardOutput=null

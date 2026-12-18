@@ -3,12 +3,19 @@
 # "<hostname>-concierge", reattaching to it where possible instead of
 # creating a new session on every (re)start.
 #
-#   1. CLAUDE_RC_SESSION_ID set   -> reattach to exactly that session.
-#   2. bridge-pointer.json exists -> reattach to the session it records
-#                                    (--session-id: no age limit, unlike
-#                                    --continue's ~4 hour window).
-#   3. nothing recorded, or the recorded session is gone
-#                                 -> fresh server with a new session.
+#   1. CLAUDE_RC_SESSION_ID set  -> reattach to exactly that session.
+#   2. a session ID is recorded  -> reattach to it with --session-id (no age
+#                                   limit, unlike --continue's ~4 hours).
+#   3. nothing recorded, or the recorded session is refused
+#                                -> fresh server with a new session.
+#
+# The session ID is recorded in this script's own state file
+# ($STATE_DIRECTORY/session-id, i.e. ~/.local/state/claude-rc/session-id).
+# Claude Code's bridge-pointer.json is not enough on its own: claude deletes
+# it on some exits (seen when the server gives up ~10 minutes after losing
+# the network, e.g. after resume from hibernate), so the next start found
+# nothing to reattach to and created a new session. The pointer is now only
+# read to learn the ID of the session the running server serves.
 #
 # A network failure never falls through to step 3: the script exits 69 so
 # systemd retries the reattach once the network is up.
@@ -16,31 +23,88 @@
 CLAUDE=${CLAUDE:-$HOME/.local/bin/claude}
 NAME=${CLAUDE_RC_NAME:-$(uname -n)-concierge}
 # A reattach that dies sooner than this did not get going.
-QUICK_FAIL_SECS=60
+QUICK_FAIL_SECS=${QUICK_FAIL_SECS:-60}
 # Exit status claude uses when the API is unreachable (EX_UNAVAILABLE).
 EX_UNAVAILABLE=69
 # Messages that mean "could not talk to the server", not "no such session".
 NETWORK_ERRORS="Couldn't reach|EAI_AGAIN|ENOTFOUND|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENETUNREACH"
+# How often to copy the running server's session ID from the pointer.
+RECORD_EVERY_SECS=${RECORD_EVERY_SECS:-5}
 
 # Claude Code's per-directory project folder: every non-alphanumeric -> "-".
-POINTER=$HOME/.claude/projects/$(pwd | sed 's/[^A-Za-z0-9]/-/g')/bridge-pointer.json
+POINTER=${CLAUDE_RC_POINTER:-$HOME/.claude/projects/$(pwd | sed 's/[^A-Za-z0-9]/-/g')/bridge-pointer.json}
+# Set by StateDirectory= in the unit; the fallback is the same place.
+STATE_DIR=${STATE_DIRECTORY:-${XDG_STATE_HOME:-$HOME/.local/state}/claude-rc}
+STATE=$STATE_DIR/session-id
+
+log() { echo "claude-rc: $*" >&2; }
+
+# Session ID in the pointer, if the pointer was written by process $1.
+pointer_sid() {
+    [ -r "$POINTER" ] || return 0
+    jq -r --argjson pid "$1" 'select(.pid == $pid) | .sessionId // empty' \
+        "$POINTER" 2>/dev/null
+}
+
+record_sid() {
+    [ -n "$1" ] || return 0
+    [ "$1" = "$(cat "$STATE" 2>/dev/null)" ] && return 0
+    mkdir -p "$STATE_DIR" && printf '%s\n' "$1" > "$STATE.tmp" &&
+        mv -f "$STATE.tmp" "$STATE" && log "recorded session $1"
+}
+
+# Run claude in the background, keep the state file in step with the session
+# it serves, and return its exit status. stderr still reaches the journal; a
+# copy goes to $errlog (if set) to classify failures.
+run_claude() {
+    if [ -n "${errlog:-}" ]; then
+        "$CLAUDE" remote-control "$@" 2> >(tee "$errlog" >&2) &
+    else
+        "$CLAUDE" remote-control "$@" &
+    fi
+    cpid=$!
+    (
+        while kill -0 "$cpid" 2>/dev/null; do
+            sleep "$RECORD_EVERY_SECS"
+            record_sid "$(pointer_sid "$cpid")"
+        done
+    ) &
+    wpid=$!
+    # systemd signals the whole cgroup, claude included: just wait for it.
+    trap : TERM INT
+    # `wait` returns early (status > 128) when a trapped signal arrives;
+    # keep waiting until claude itself has exited.
+    while :; do
+        wait "$cpid"
+        rc=$?
+        kill -0 "$cpid" 2>/dev/null || break
+    done
+    kill "$wpid" 2>/dev/null
+    wait "$wpid" 2>/dev/null
+    wait  # let tee flush errlog
+    trap - TERM INT
+    return "$rc"
+}
 
 if [ -n "${CLAUDE_RC_SESSION_ID:-}" ]; then
     exec "$CLAUDE" remote-control --session-id "$CLAUDE_RC_SESSION_ID"
 fi
 
-sid=
-[ -r "$POINTER" ] && sid=$(jq -r '.sessionId // empty' "$POINTER" 2>/dev/null)
+sid=$(cat "$STATE" 2>/dev/null)
+if [ ! -e "$STATE" ] && [ -r "$POINTER" ]; then
+    # First run of this version: adopt whatever the pointer recorded.
+    sid=$(jq -r '.sessionId // empty' "$POINTER" 2>/dev/null)
+    record_sid "$sid"
+fi
 
 if [ -n "$sid" ]; then
     errlog=$(mktemp)
     start=$(date +%s)
-    # stderr still reaches the journal live; a copy is kept to classify failures.
-    "$CLAUDE" remote-control --session-id "$sid" 2> >(tee "$errlog" >&2)
+    run_claude --session-id "$sid"
     rc=$?
-    wait  # let tee flush errlog
     net_error=$(grep -ciE "$NETWORK_ERRORS" "$errlog")
     rm -f "$errlog"
+    errlog=
     elapsed=$(( $(date +%s) - start ))
 
     # Ran for a while, or the API was unreachable: let systemd retry the
@@ -49,10 +113,14 @@ if [ -n "$sid" ]; then
         exit "$rc"
     fi
     if [ "$net_error" -gt 0 ]; then
-        echo "claude-rc: reattach to $sid failed on the network; retrying later" >&2
+        log "reattach to $sid failed on the network; retrying later"
         exit "$EX_UNAVAILABLE"
     fi
-    echo "claude-rc: reattach to $sid exited $rc after ${elapsed}s; starting a fresh session" >&2
+    log "reattach to $sid exited $rc after ${elapsed}s; starting a fresh session"
+    # Leave the file empty (not absent) so the dead ID is not re-adopted
+    # from the pointer; the fresh server's ID replaces it.
+    mkdir -p "$STATE_DIR" && : > "$STATE"
 fi
 
-exec "$CLAUDE" remote-control --name "$NAME"
+run_claude --name "$NAME"
+exit $?

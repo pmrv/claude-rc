@@ -1,0 +1,71 @@
+#!/bin/bash
+# Exercise claude-rc-start against tests/fake-claude. No network, no real
+# claude. Usage: tests/run-tests
+here=$(cd "$(dirname "$0")" && pwd)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+export CLAUDE=$here/fake-claude CLAUDE_RC_POINTER=$work/pointer.json \
+    STATE_DIRECTORY=$work/state FAKE_LOG=$work/calls RECORD_EVERY_SECS=1 QUICK_FAIL_SECS=2
+fail=0
+run() { "$here/../claude-rc-start" 2>>"$work/stderr"; echo $?; }
+check() { if [ "$2" = "$3" ]; then echo "ok   $1"; else echo "FAIL $1: got '$2' want '$3'"; fail=1; fi; }
+state() { cat "$STATE_DIRECTORY/session-id" 2>/dev/null; }
+
+# 1. Nothing recorded: fresh session, and its ID gets recorded.
+rc=$(FAKE_SECS=3 run)
+check "fresh start exits 0" "$rc" 0
+first=$(state)
+check "fresh session recorded" "${first:0:12}" session_new_
+
+# 2. Server dropped the pointer on exit (the bug): still reattach.
+FAKE_SECS=3 FAKE_CLEAR=1 run >/dev/null
+rm -f "$CLAUDE_RC_POINTER"
+: > "$FAKE_LOG"
+FAKE_SECS=3 run >/dev/null
+check "reattaches without pointer" "$(head -1 "$FAKE_LOG")" "fake-claude remote-control --session-id $first"
+
+# 3. Network failure on reattach: exit 69, keep the session.
+: > "$FAKE_LOG"
+rc=$(FAKE_MODE=net run)
+check "network failure exits 69" "$rc" 69
+check "network failure keeps session" "$(state)" "$first"
+check "network failure does not start fresh" "$(wc -l < "$FAKE_LOG")" 1
+rc=$(FAKE_MODE=eai run)
+check "EAI_AGAIN exits 69" "$rc" 69
+check "EAI_AGAIN keeps session" "$(state)" "$first"
+
+# 4. Session refused: fresh session replaces it, in the same run.
+: > "$FAKE_LOG"
+FAKE_REFUSE=$first FAKE_SECS=3 run >/dev/null
+check "refused session tried first" "$(sed -n 1p "$FAKE_LOG")" "fake-claude remote-control --session-id $first"
+check "refused session falls back to fresh" "$(sed -n 2p "$FAKE_LOG" | cut -d' ' -f3)" --name
+second=$(state)
+check "new session recorded after refusal" "${second:0:12}" session_new_
+[ "$second" != "$first" ]; check "new session differs" $? 0
+
+# 4b. Refused, and the fresh start fails too: the dead ID is not re-adopted
+# from the pointer on the next start.
+printf '{"sessionId":"%s","pid":1}\n' "$second" > "$CLAUDE_RC_POINTER"
+FAKE_MODE=refuse run >/dev/null
+: > "$FAKE_LOG"
+FAKE_SECS=3 run >/dev/null
+check "dead session not re-adopted" "$(head -1 "$FAKE_LOG" | cut -d' ' -f3)" --name
+
+# 5. Migration: no state file yet, pointer present -> adopt pointer's ID.
+rm -rf "$STATE_DIRECTORY"
+printf '{"sessionId":"session_from_pointer","pid":1}\n' > "$CLAUDE_RC_POINTER"
+: > "$FAKE_LOG"
+FAKE_SECS=3 run >/dev/null
+check "adopts pointer on first run" "$(head -1 "$FAKE_LOG")" "fake-claude remote-control --session-id session_from_pointer"
+
+# 6. SIGTERM to the whole group: script waits for claude and returns.
+: > "$FAKE_LOG"
+setsid "$here/../claude-rc-start" 2>>"$work/stderr" &
+spid=$!
+sleep 1.5
+kill -TERM -- -"$spid"
+wait "$spid"; rc=$?
+check "stops on SIGTERM" "$([ "$rc" -ne 0 ] && echo stopped)" stopped
+
+[ $fail -eq 0 ] && echo "all passed" || { echo "--- stderr"; cat "$work/stderr"; }
+exit $fail
