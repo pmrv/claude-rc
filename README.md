@@ -23,6 +23,11 @@ on this machine can be driven from claude.ai/code or the Claude mobile app.
   `~/.config/claude-rc/env` as `CLAUDE_RC_SESSION_ID=<id>` (remove the line to
   return to the recorded session). To force a fresh session, empty
   `~/.local/state/claude-rc/session-id` and restart.
+- Started without `StateDirectory=` (e.g. a second server via `systemd-run`),
+  the script records its ID in `~/.local/state/claude-rc/<name>/session-id`, so
+  give each server its own `CLAUDE_RC_NAME`.
+- To serve a directory other than `~/projects`, override `WorkingDirectory=` in
+  a drop-in (`systemctl --user edit claude-rc`).
 - `tests/run-tests` exercises the script against a fake `claude`.
 - Installed by symlink: `~/.config/systemd/user/claude-rc.service` ->
   `~/projects/claude-rc/claude-rc.service`.

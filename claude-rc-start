@@ -33,8 +33,9 @@ RECORD_EVERY_SECS=${RECORD_EVERY_SECS:-5}
 
 # Claude Code's per-directory project folder: every non-alphanumeric -> "-".
 POINTER=${CLAUDE_RC_POINTER:-$HOME/.claude/projects/$(pwd | sed 's/[^A-Za-z0-9]/-/g')/bridge-pointer.json}
-# Set by StateDirectory= in the unit; the fallback is the same place.
-STATE_DIR=${STATE_DIRECTORY:-${XDG_STATE_HOME:-$HOME/.local/state}/claude-rc}
+# Set by StateDirectory= in the unit. Without it, keep one directory per server
+# name so several servers on one machine never pick up each other's session.
+STATE_DIR=${STATE_DIRECTORY:-${XDG_STATE_HOME:-$HOME/.local/state}/claude-rc/$NAME}
 STATE=$STATE_DIR/session-id
 
 log() { echo "claude-rc: $*" >&2; }
