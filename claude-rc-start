@@ -17,8 +17,8 @@
 # nothing to reattach to and created a new session. The pointer is now only
 # read to learn the ID of the session the running server serves.
 #
-# A network failure never falls through to step 3: the script exits 69 so
-# systemd retries the reattach once the network is up.
+# A network failure or a logged-out claude never falls through to step 3: the
+# script exits 69 so systemd retries the reattach until it can work.
 
 CLAUDE=${CLAUDE:-$HOME/.local/bin/claude}
 NAME=${CLAUDE_RC_NAME:-$(uname -n)-concierge}
@@ -28,6 +28,8 @@ QUICK_FAIL_SECS=${QUICK_FAIL_SECS:-60}
 EX_UNAVAILABLE=69
 # Messages that mean "could not talk to the server", not "no such session".
 NETWORK_ERRORS="Couldn't reach|EAI_AGAIN|ENOTFOUND|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENETUNREACH"
+# Messages that mean "this machine is logged out": the session itself is fine.
+AUTH_ERRORS="must be logged in|claude auth login"
 # How often to copy the running server's session ID from the pointer.
 RECORD_EVERY_SECS=${RECORD_EVERY_SECS:-5}
 
@@ -104,6 +106,7 @@ if [ -n "$sid" ]; then
     run_claude --session-id "$sid"
     rc=$?
     net_error=$(grep -ciE "$NETWORK_ERRORS" "$errlog")
+    auth_error=$(grep -ciE "$AUTH_ERRORS" "$errlog")
     rm -f "$errlog"
     errlog=
     elapsed=$(( $(date +%s) - start ))
@@ -115,6 +118,10 @@ if [ -n "$sid" ]; then
     fi
     if [ "$net_error" -gt 0 ]; then
         log "reattach to $sid failed on the network; retrying later"
+        exit "$EX_UNAVAILABLE"
+    fi
+    if [ "$auth_error" -gt 0 ]; then
+        log "not logged in (run: claude auth login); keeping $sid, retrying later"
         exit "$EX_UNAVAILABLE"
     fi
     log "reattach to $sid exited $rc after ${elapsed}s; starting a fresh session"

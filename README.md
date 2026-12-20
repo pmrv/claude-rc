@@ -16,8 +16,9 @@ on this machine can be driven from claude.ai/code or the Claude mobile app.
   server gives up ~10 minutes after losing the network on resume from
   hibernate), which made every such restart create a new session.
 - A fresh session is created only when nothing is recorded or the reattach is
-  refused for a reason other than the network; network failures exit 69 so
-  systemd retries the same session. On first run the ID is adopted from the
+  refused for a reason other than the network or being logged out; those exit
+  69 so systemd retries the same session. If the journal says `not logged in`,
+  run `claude auth login` on that machine; the next retry picks it up. On first run the ID is adopted from the
   pointer if there is one.
 - To pin one fixed session regardless of age, put its ID in
   `~/.config/claude-rc/env` as `CLAUDE_RC_SESSION_ID=<id>` (remove the line to

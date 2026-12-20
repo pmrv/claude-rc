@@ -1,7 +1,8 @@
 #!/bin/bash
 # Stand-in for `claude remote-control` used by tests/run-tests.
 # FAKE_MODE: ok (write pointer, run FAKE_SECS, exit 0), refuse (exit 1 at
-# once), net (exit 1 with "Couldn't reach"), eai (exit 69).
+# once), net (exit 1 with "Couldn't reach"), auth (exit 1, logged out),
+# eai (exit 69).
 # FAKE_REFUSE=<id> refuses only that session.
 # With --session-id it serves that session; otherwise it invents one.
 echo "fake-claude $*" >> "$FAKE_LOG"
@@ -11,6 +12,7 @@ sid=session_new_$$
 case ${FAKE_MODE:-ok} in
   refuse) echo "Error: session $sid not found" >&2; exit 1 ;;
   net) echo "Error: Couldn't reach the server to look up session $sid." >&2; exit 1 ;;
+  auth) echo "Error: You must be logged in to use Remote Control." >&2; exit 1 ;;
   eai) echo "Error: getaddrinfo EAI_AGAIN api.anthropic.com" >&2; exit 69 ;;
 esac
 printf '{"sessionId":"%s","pid":%d}\n' "$sid" $$ > "$CLAUDE_RC_POINTER"

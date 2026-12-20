@@ -34,6 +34,13 @@ rc=$(FAKE_MODE=eai run)
 check "EAI_AGAIN exits 69" "$rc" 69
 check "EAI_AGAIN keeps session" "$(state)" "$first"
 
+# 3b. Logged out: exit 69, keep the session, no fresh start.
+: > "$FAKE_LOG"
+rc=$(FAKE_MODE=auth run)
+check "logged out exits 69" "$rc" 69
+check "logged out keeps session" "$(state)" "$first"
+check "logged out does not start fresh" "$(wc -l < "$FAKE_LOG")" 1
+
 # 4. Session refused: fresh session replaces it, in the same run.
 : > "$FAKE_LOG"
 FAKE_REFUSE=$first FAKE_SECS=3 run >/dev/null
